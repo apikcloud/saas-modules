@@ -5,9 +5,9 @@ import os
 import odoo
 import psycopg2
 from odoo import http
-from odoo.addons.web.controllers.main import ensure_db, Home
+from odoo.addons.web.controllers.main import ensure_db
 from odoo.http import request
-from odoo.tools import config
+from odoo.tools import config, str2bool
 
 
 class HealthCheckFilter(logging.Filter):
@@ -24,31 +24,35 @@ class HealthCheckFilter(logging.Filter):
 logging.getLogger("werkzeug").addFilter(HealthCheckFilter("GET /web/health"))
 
 
-class HealthController(Home):
-    @http.route("/web/health", type="http", auth="none", save_session=False)
-    def health(self, db_server_status=False, filestore=False):
-        # Safety net: throws an explicit exception if no database is
-        # selectable (incorrect db_filter, database missing, broken routing)
-        ensure_db()
-
+class HealthController(http.Controller):
+    @http.route("/web/health", type="http", auth="none", csrf=False, methods=["GET"])
+    def health(self, db_server_status=False, filestore=False, **kw):
         health_info = {"status": "pass"}
         status = 200
 
-        if db_server_status:
+        try:
+            ensure_db()
+        except Exception:
+            health_info["status"] = "fail"
+            health_info["db"] = False
+            status = 500
+
+        if status == 200 and str2bool(str(db_server_status)):
             try:
-                odoo.sql_db.db_connect("postgres").cursor().close()
+                with odoo.sql_db.db_connect("postgres").cursor() as cr:
+                    cr.execute("SELECT 1")
                 health_info["db_server_status"] = True
             except psycopg2.Error:
                 health_info["db_server_status"] = False
                 health_info["status"] = "fail"
                 status = 500
 
-        if filestore:
+        if status == 200 and str2bool(str(filestore)):
             try:
                 fs_ok = self._check_filestore()
                 health_info["filestore"] = fs_ok
                 if not fs_ok:
-                    raise Exception("filestore not accessible")
+                    raise RuntimeError("Filestore not accessible")
             except Exception:
                 health_info["filestore"] = False
                 health_info["status"] = "fail"
@@ -66,7 +70,6 @@ class HealthController(Home):
         the custom S3 storage module is being phased out,
         instances still using it must not enable `filestore=1`.
         """
-
         data_dir = config.filestore(request.db) if request.db else None
         return bool(
             data_dir
