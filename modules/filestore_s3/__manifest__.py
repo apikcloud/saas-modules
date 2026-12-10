@@ -2,7 +2,7 @@
     "name": "Odoo S3",
     "summary": """
         Allows you to use an aditional filestore with AWS S3.""",
-    "version": "20.0.1.0.0",
+    "version": "19.0.1.0.0",
     "description": """
         The basis of the module is to allow the exact same structure of the odoo filestore
         inside an S3 bucket. The default behaviour is always to consider the unavailabily
@@ -24,6 +24,8 @@
         "python": ["awscli", "botocore", "boto3"],
     },
     "data": [],
-    "installable": True,
+    # Object-storage filestores are legacy: this module is not ported to
+    # Odoo 20 (Odoo 19 is the last supported version).
+    "installable": False,
     "post_init_hook": "_post_install_hook",
 }
