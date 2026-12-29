@@ -1,6 +1,10 @@
 # Copyright (c) Log'in Line 2026
 """Make the websocket session check of the ``bus`` addon work with a database store.
 
+Only used on the 20.0 builds older than 2026-11-30. Later ones delegate the storage
+access to ``SessionStore.refresh``, which ``PGSessionStore`` implements: nothing is
+patched there.
+
 Since the 20.0 build of 2026-10-15, ``odoo.addons.bus.session_helpers.check_sessions``
 (called by the bus dispatcher for every websocket, in the gevent process) does not
 go through ``store.get()`` to find out whether a session changed: it opens the session

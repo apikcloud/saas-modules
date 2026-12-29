@@ -29,6 +29,7 @@ import functools
 import json
 import logging
 import os
+import time
 
 import odoo
 import psycopg2
@@ -91,9 +92,9 @@ def with_cursor(func):
 class PGSessionStore(SessionStore):
     """Session store keeping the sessions in a PostgreSQL ``http_sessions`` table.
 
-    Only the storage primitives (``save``, ``delete``, ``get``, ``vacuum``,
-    ``get_missing_session_identifiers`` and ``delete_from_identifiers``) are
-    reimplemented. ``generate_key``, ``is_valid_session_id``, ``new``,
+    Only the storage primitives (``save``, ``delete``, ``get``, ``refresh``,
+    ``vacuum``, ``get_missing_session_identifiers`` and
+    ``delete_from_identifiers``) are reimplemented. ``generate_key``, ``is_valid_session_id``, ``new``,
     ``rotate`` and ``delete_old_sessions`` are storage agnostic and inherited
     from Odoo's :class:`~odoo.http.session.SessionStore`.
     """
@@ -168,6 +169,38 @@ class PGSessionStore(SessionStore):
 
     @with_lock
     @with_cursor
+    def _load_sessions(self, sids):
+        """Load the stored sessions among ``sids`` in one query, keyed by sid."""
+        self._cr.execute(
+            "SELECT sid, write_date, payload FROM http_sessions WHERE sid = ANY(%s)",
+            (list(sids),),
+        )
+        sessions = {}
+        for sid, write_date, payload in self._cr.fetchall():
+            try:
+                session = self.session_cls(json.loads(payload), sid, new=False)
+            except ValueError:
+                _logger.debug(
+                    "Could not load session data. Use empty session.", exc_info=True
+                )
+                sessions[sid] = self.session_cls({}, sid, new=False)
+                continue
+            # Session.version only exists on the builds providing refresh()
+            if hasattr(session, "version"):
+                session.version = write_date
+            sessions[sid] = session
+        return sessions
+
+    @with_lock
+    @with_cursor
+    def _get_session_stamps(self, sids):
+        """Change marker (``write_date``) of the stored sessions, keyed by sid."""
+        self._cr.execute(
+            "SELECT sid, write_date FROM http_sessions WHERE sid = ANY(%s)",
+            (list(sids),),
+        )
+        return dict(self._cr.fetchall())
+
     def get(self, sid, *, keep_sid=False):
         """Get a session for the sid.
 
@@ -181,40 +214,68 @@ class PGSessionStore(SessionStore):
         if not self.is_valid_session_id(sid):
             return self.new()
 
-        self._cr.execute("SELECT payload FROM http_sessions WHERE sid=%s", (sid,))
-        row = self._cr.fetchone()
-        if row is None:
-            if keep_sid:
-                _logger.debug("Session %s not found in db. Use empty session.", sid[:8])
-                return self.session_cls({}, sid, new=False)
-            _logger.debug("Session %s not found in db. Use new session.", sid[:8])
-            return self.new()
-
-        try:
-            data = json.loads(row[0])
-        except ValueError:
-            _logger.debug(
-                "Could not load session data. Use empty session.", exc_info=True
-            )
+        session = self._load_sessions([sid]).get(sid)
+        if session is not None:
+            return session
+        if keep_sid:
+            _logger.debug("Session %s not found in db. Use empty session.", sid[:8])
             return self.session_cls({}, sid, new=False)
+        _logger.debug("Session %s not found in db. Use new session.", sid[:8])
+        return self.new()
 
-        return self.session_cls(data, sid, new=False)
+    def refresh(self, sessions):
+        """Get the latest version of each session, keyed by the given sid.
 
-    @with_lock
-    @with_cursor
+        Same contract as ``odoo.http.session.SessionStore.refresh`` (Odoo builds
+        since 2026-11-30), which the bus calls for every websocket session:
+
+        * a rotated session is replaced by its latest successor;
+        * deleted and expired sessions are left out;
+        * a session unchanged since it was loaded is returned as is.
+
+        The payloads are only read for the sessions whose ``write_date`` changed.
+        """
+        now = time.time()
+        given_by_sid = {}
+        for session in sessions:
+            if self.is_valid_session_id(session.sid):
+                given_by_sid.setdefault(session.sid, session)
+        if not given_by_sid:
+            return {}
+        stamps = self._get_session_stamps(given_by_sid)
+        changed = [
+            sid for sid, stamp in stamps.items() if given_by_sid[sid].version != stamp
+        ]
+        loaded = self._load_sessions(changed) if changed else {}
+
+        refreshed_by_sid = {}
+        for sid, given in given_by_sid.items():
+            if sid not in stamps:
+                continue  # session no longer exists
+            session = given if given.version == stamps[sid] else loaded.get(sid)
+            if session is None:
+                continue  # deleted between the two queries
+            while next_sid := session.get("next_sid"):
+                session = self.get(next_sid)
+            if session.is_new:
+                continue  # the successor no longer exists
+            self.delete_old_sessions(session)
+            if session.get("deletion_time", float("inf")) > now:
+                refreshed_by_sid[sid] = session
+        return refreshed_by_sid
+
     def get_session_stamp(self, sid):
         """Change marker of the stored session, ``None`` when it does not exist.
 
         Counterpart of the ``(mtime, inode)`` of a session file: ``save`` always
         refreshes ``write_date``, so a different value means the payload may have
-        changed. Used by the bus websocket session check, see
+        changed. Used by the bus websocket session check of the Odoo builds without
+        ``SessionStore.refresh``, see
         :mod:`odoo.addons.session_db.bus_session_helpers`.
         """
         if not self.is_valid_session_id(sid):
             return None
-        self._cr.execute("SELECT write_date FROM http_sessions WHERE sid=%s", (sid,))
-        row = self._cr.fetchone()
-        return None if row is None else row[0]
+        return self._get_session_stamps([sid]).get(sid)
 
     @with_lock
     @with_cursor
@@ -300,8 +361,10 @@ http_session.SessionStore = SessionStoreSelector
 # Drop any store built before this module was imported.
 http_session.session_store.cache_clear()
 
-# The bus websocket session check reads session files directly: give it a
-# storage agnostic implementation (see bus_session_helpers).
-from .bus_session_helpers import patch_bus_check_sessions
+# Before SessionStore.refresh existed (Odoo builds older than 2026-11-30), the bus
+# websocket session check read the session files directly: give it a storage
+# agnostic implementation (see bus_session_helpers).
+if not hasattr(SessionStore, "refresh"):
+    from .bus_session_helpers import patch_bus_check_sessions
 
-patch_bus_check_sessions()
+    patch_bus_check_sessions()

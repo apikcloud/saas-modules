@@ -1,4 +1,5 @@
 import sys
+import time
 from unittest import mock
 
 from odoo.addons.session_db import bus_session_helpers
@@ -10,6 +11,9 @@ from odoo.tools import config
 
 from .test_pg_session_store import _make_postgres_uri
 
+# Odoo builds since 2026-11-30: the bus relies on SessionStore.refresh
+HAS_REFRESH = hasattr(http_session.SessionStore, "refresh")
+
 
 class TestBusCheckSessions(TransactionCase):
     """The bus websocket session check must work with sessions stored in PostgreSQL."""
@@ -19,13 +23,16 @@ class TestBusCheckSessions(TransactionCase):
         _, connection_info = connection_info_for(config["db_name"][0])
         self.uri = _make_postgres_uri(**connection_info)
         self.session_store = PGSessionStore(self.uri, session_cls=http_session.Session)
+        self.helpers = sys.modules[bus_session_helpers.BUS_SESSION_HELPERS]
         patcher = mock.patch.object(
-            bus_session_helpers, "session_store", return_value=self.session_store
+            self.helpers if HAS_REFRESH else bus_session_helpers,
+            "session_store",
+            return_value=self.session_store,
         )
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.helpers = sys.modules[bus_session_helpers.BUS_SESSION_HELPERS]
-        self.helpers._stat_by_sid.clear()
+        if not HAS_REFRESH:
+            self.helpers._stat_by_sid.clear()
         self.user = new_test_user(self.env, "bob", groups="base.group_user")
 
     def _logged_session(self, user=None):
@@ -38,9 +45,16 @@ class TestBusCheckSessions(TransactionCase):
         return session
 
     def test_bus_is_patched(self):
-        """Both the helpers module and the dispatcher must use our implementation."""
+        """``check_sessions`` is only replaced on the builds without ``refresh``."""
         from odoo.addons.bus import bus_dispatcher, session_helpers
 
+        if HAS_REFRESH:
+            for module in (session_helpers, bus_dispatcher):
+                self.assertIsNot(
+                    module.check_sessions, bus_session_helpers.check_sessions
+                )
+            self.assertNotIn(bus_session_helpers._finder, sys.meta_path)
+            return
         self.assertIs(
             session_helpers.check_sessions, bus_session_helpers.check_sessions
         )
@@ -65,43 +79,39 @@ class TestBusCheckSessions(TransactionCase):
 
     def test_valid_session_resolved(self):
         session = self._logged_session()
-        resolved = bus_session_helpers.check_sessions(self.env.cr, [session])
+        resolved = self.helpers.check_sessions(self.env.cr, [session])
         self.assertIn(session.sid, resolved)
         self.assertEqual(resolved[session.sid].uid, self.user.id)
 
     def test_anonymous_session_resolved(self):
         session = self.session_store.new()
-        self.assertIn(
-            session.sid, bus_session_helpers.check_sessions(self.env.cr, [session])
-        )
+        self.assertIn(session.sid, self.helpers.check_sessions(self.env.cr, [session]))
 
     def test_deleted_session_dropped(self):
         session = self._logged_session()
         self.session_store.delete(session)
         self.assertNotIn(
-            session.sid, bus_session_helpers.check_sessions(self.env.cr, [session])
+            session.sid, self.helpers.check_sessions(self.env.cr, [session])
         )
 
     def test_token_change_dropped(self):
         session = self._logged_session()
-        self.assertIn(
-            session.sid, bus_session_helpers.check_sessions(self.env.cr, [session])
-        )
+        self.assertIn(session.sid, self.helpers.check_sessions(self.env.cr, [session]))
         self.user.password = "bob_new_password"
         self.assertNotIn(
-            session.sid, bus_session_helpers.check_sessions(self.env.cr, [session])
+            session.sid, self.helpers.check_sessions(self.env.cr, [session])
         )
 
     def test_changed_session_reloaded(self):
         """A session rewritten in the store is reloaded, an untouched one is reused."""
         session = self._logged_session()
         # first check: no stamp cached yet, the session is read from the store
-        resolved = bus_session_helpers.check_sessions(self.env.cr, [session])
+        resolved = self.helpers.check_sessions(self.env.cr, [session])
         self.assertIsNot(resolved[session.sid], session)
         self.assertEqual(resolved[session.sid].sid, session.sid)
         loaded = resolved[session.sid]
         # unchanged in the store: the in-memory session is kept as is
-        resolved = bus_session_helpers.check_sessions(self.env.cr, [loaded])
+        resolved = self.helpers.check_sessions(self.env.cr, [loaded])
         self.assertIs(resolved[session.sid], loaded)
         # rewritten in the store with a different write_date: reloaded
         session["marker"] = "changed"
@@ -114,7 +124,7 @@ class TestBusCheckSessions(TransactionCase):
         stale = self.session_store.session_cls(
             dict(session, marker="stale"), session.sid
         )
-        resolved = bus_session_helpers.check_sessions(self.env.cr, [stale])
+        resolved = self.helpers.check_sessions(self.env.cr, [stale])
         self.assertEqual(resolved[session.sid]["marker"], "changed")
 
     def test_rotated_session_followed(self):
@@ -125,7 +135,7 @@ class TestBusCheckSessions(TransactionCase):
         self.session_store.save(session)
         self.addCleanup(self.session_store.delete_from_identifiers, [session.sid[:42]])
         stale = self.session_store.get(old_sid)
-        resolved = bus_session_helpers.check_sessions(self.env.cr, [stale])
+        resolved = self.helpers.check_sessions(self.env.cr, [stale])
         self.assertIn(old_sid, resolved)
         self.assertEqual(resolved[old_sid].sid, session.sid)
 
@@ -136,5 +146,44 @@ class TestBusCheckSessions(TransactionCase):
             PGSessionStore, "get_session_path", side_effect=AssertionError("path used")
         ):
             self.assertIn(
-                session.sid, bus_session_helpers.check_sessions(self.env.cr, [session])
+                session.sid, self.helpers.check_sessions(self.env.cr, [session])
             )
+
+    def test_refresh(self):
+        if not HAS_REFRESH:
+            self.skipTest("SessionStore.refresh does not exist on this Odoo build")
+        store = self.session_store
+        kept, deleted, expired = (self._logged_session() for _ in range(3))
+        store.delete(deleted)
+        expired["deletion_time"] = time.time() - 1
+        store.save(expired)
+        invalid = store.session_cls({"uid": self.user.id}, "not a valid sid")
+        # two successive rotations: the latest successor must be returned
+        last, middle, first = (self._logged_session() for _ in range(3))
+        middle["next_sid"] = last.sid
+        store.save(middle)
+        first["next_sid"] = middle.sid
+        store.save(first)
+        # rotated, but the successor is gone
+        orphan = self._logged_session()
+        orphan["next_sid"] = store.generate_key()
+        store.save(orphan)
+
+        refreshed = store.refresh(
+            [kept, kept, deleted, expired, invalid, first, orphan]
+        )
+        self.assertEqual(set(refreshed), {kept.sid, first.sid})
+        self.assertEqual(refreshed[first.sid].sid, last.sid)
+        self.assertEqual(store.refresh([]), {})
+
+    def test_refresh_only_loads_changed_sessions(self):
+        if not HAS_REFRESH:
+            self.skipTest("SessionStore.refresh does not exist on this Odoo build")
+        store = self.session_store
+        sessions = [store.get(self._logged_session().sid) for _ in range(3)]
+        with mock.patch.object(
+            store, "_load_sessions", side_effect=AssertionError("payload read")
+        ):
+            refreshed = store.refresh(sessions)
+        for session in sessions:
+            self.assertIs(refreshed[session.sid], session)
